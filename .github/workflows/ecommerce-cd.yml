@@ -1,0 +1,275 @@
+# =============================================================================
+# E-Commerce Microservice CI/CD Pipeline (GitHub Actions)
+# Stages:
+#   1-2 : Checkout, Gitleaks Secret Scan, Flake8 Linting & SonarQube Analysis
+#   3   : Automated Pytest Suite enforcing >= 80% Code Coverage
+#   4   : Docker Build, Trivy Vulnerability Scan (CRITICAL,HIGH) & GHCR Push
+#   5   : Automated Staging Deployment & Rollout Verification
+#   6-7 : Production Progressive Rollout (Argo Rollouts / K8s) + Auto-Rollback
+# =============================================================================
+name: E-Commerce CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/cart-order-service
+  PYTHON_VERSION: "3.12"
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Stage 1-2: Secret Scanning, Code Linting & Static Analysis
+  # ---------------------------------------------------------------------------
+  security-and-lint:
+    name: Stage 1-2 | Secrets, Flake8 & SonarQube
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: app/requirements.txt
+
+      - name: Install lint dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements.txt
+
+      - name: Run Flake8 static linter
+        run: flake8 app --count --show-source --statistics
+
+      - name: Run SonarQube static code analysis
+        if: ${{ secrets.SONAR_TOKEN != '' }}
+        uses: SonarSource/sonarqube-scan-action@v4
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.projectKey=ecommerce-cart-service
+            -Dsonar.sources=app
+            -Dsonar.python.version=3.12
+
+  # ---------------------------------------------------------------------------
+  # Stage 3: Automated Pytest Execution with >= 80% Coverage Gate
+  # ---------------------------------------------------------------------------
+  unit-tests:
+    name: Stage 3 | Pytest & Coverage Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: app/requirements.txt
+
+      - name: Install application & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements.txt
+
+      - name: Execute Pytest with 80% coverage threshold
+        run: |
+          pytest app/tests \
+            --verbose \
+            --cov=app \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage.xml \
+            --cov-fail-under=80
+
+      - name: Upload coverage report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+  # ---------------------------------------------------------------------------
+  # Stage 4: Container Build, Trivy Vulnerability Scan & GHCR Push
+  # ---------------------------------------------------------------------------
+  build-scan-push:
+    name: Stage 4 | Build, Trivy Scan & Push GHCR
+    runs-on: ubuntu-latest
+    needs: [security-and-lint, unit-tests]
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set lowercase image tag metadata
+        id: meta
+        run: |
+          LOWER_IMAGE=$(echo "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
+          echo "image_repo=${LOWER_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${LOWER_IMAGE}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image locally for vulnerability scanning
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          tags: ${{ steps.meta.outputs.image_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run Trivy vulnerability scan (CRITICAL, HIGH)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.meta.outputs.image_tag }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Log in to GitHub Container Registry (ghcr.io)
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified container image to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_tag }}
+            ${{ steps.meta.outputs.image_repo }}:latest
+          cache-from: type=gha
+
+  # ---------------------------------------------------------------------------
+  # Stage 5: Automated Staging Deployment & Rollout Verification
+  # ---------------------------------------------------------------------------
+  deploy-staging:
+    name: Stage 5 | Deploy to Staging K8s
+    runs-on: ubuntu-latest
+    needs: build-scan-push
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    environment: staging
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure Kubernetes credentials
+        uses: azure/k8s-set-context@v4
+        with:
+          method: kubeconfig
+          kubeconfig: ${{ secrets.KUBE_CONFIG }}
+
+      - name: Deploy cart-service to staging namespace
+        run: |
+          kubectl create namespace staging --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -n staging -f k8s/deployment.yaml
+          kubectl apply -n staging -f k8s/service.yaml
+          kubectl set image deployment/cart-service \
+            cart-service=${{ needs.build-scan-push.outputs.image_tag }} \
+            -n staging
+
+      - name: Verify staging rollout status
+        run: |
+          kubectl rollout status deployment/cart-service \
+            -n staging \
+            --timeout=180s
+          kubectl get pods -n staging -l app=cart-service
+
+  # ---------------------------------------------------------------------------
+  # Stage 6-7: Production Progressive Rollout & Automatic Rollback on Failure
+  # ---------------------------------------------------------------------------
+  deploy-production:
+    name: Stage 6-7 | Production Rollout & Rollback Guard
+    runs-on: ubuntu-latest
+    needs: [build-scan-push, deploy-staging]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure Kubernetes credentials
+        uses: azure/k8s-set-context@v4
+        with:
+          method: kubeconfig
+          kubeconfig: ${{ secrets.KUBE_CONFIG }}
+
+      - name: Apply production Kubernetes manifests
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/deployment.yaml
+          kubectl apply -f k8s/service.yaml
+          kubectl apply -f k8s/hpa.yaml
+
+      - name: Trigger progressive production rollout
+        run: |
+          if kubectl get crd rollouts.argoproj.io >/dev/null 2>&1 && \
+             kubectl get rollout cart-service -n e-commerce >/dev/null 2>&1; then
+            echo "Argo Rollouts detected: updating Rollout image..."
+            kubectl argo rollouts set image cart-service \
+              cart-service=${{ needs.build-scan-push.outputs.image_tag }} \
+              -n e-commerce
+            kubectl argo rollouts status cart-service \
+              -n e-commerce \
+              --timeout 300s
+          else
+            echo "Standard Kubernetes RollingUpdate in e-commerce namespace..."
+            kubectl set image deployment/cart-service \
+              cart-service=${{ needs.build-scan-push.outputs.image_tag }} \
+              -n e-commerce
+            kubectl rollout status deployment/cart-service \
+              -n e-commerce \
+              --timeout=300s
+          fi
+
+      - name: Verify production pods and HPA health
+        run: |
+          kubectl get deployment,svc,hpa,pods -n e-commerce -l app=cart-service
+
+      - name: Automatic rollback on production rollout failure
+        if: failure()
+        run: |
+          echo "Production rollout failed! Initiating automatic rollback..."
+          if kubectl get crd rollouts.argoproj.io >/dev/null 2>&1 && \
+             kubectl get rollout cart-service -n e-commerce >/dev/null 2>&1; then
+            kubectl argo rollouts abort cart-service -n e-commerce || true
+            kubectl argo rollouts undo cart-service -n e-commerce
+            kubectl argo rollouts status cart-service -n e-commerce --timeout 180s
+          else
+            kubectl rollout undo deployment/cart-service -n e-commerce
+            kubectl rollout status deployment/cart-service -n e-commerce --timeout=180s
+          fi

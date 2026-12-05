@@ -1,0 +1,91 @@
+# =============================================================================
+# Kubernetes Deployment for cart-service (cart-order-service)
+# Features:
+#   - 3 replicas with zero-downtime RollingUpdate strategy
+#   - Strict CPU/Memory requests and limits for QoS & HPA compatibility
+#   - Pod & Container securityContext enforcing non-root UID 1001
+#   - HTTP livenessProbe and readinessProbe on /healthz:8080
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cart-service
+  namespace: e-commerce
+  labels:
+    app: cart-service
+    app.kubernetes.io/name: cart-service
+    app.kubernetes.io/component: backend
+    app.kubernetes.io/part-of: ecommerce-platform
+    version: "1.0.0"
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: cart-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Allow up to 25% extra pods during rollout; max 10% unavailable
+      maxSurge: 25%
+      maxUnavailable: 10%
+  template:
+    metadata:
+      labels:
+        app: cart-service
+        app.kubernetes.io/name: cart-service
+        version: "1.0.0"
+    spec:
+      # Hardened pod-level security context matching Dockerfile USER 1001
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+      containers:
+        - name: cart-service
+          image: ghcr.io/vishnuvardhancodes/cart-order-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: LOG_LEVEL
+              value: "INFO"
+            - name: TAX_RATE
+              value: "0.08"
+          # Strict resource boundaries required for predictable scheduling & HPA
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          # Hardened container-level security context
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop:
+                - ALL
+          # Readiness probe gates Service traffic until /healthz responds 200
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            successThreshold: 1
+            failureThreshold: 3
+          # Liveness probe restarts unhealthy containers automatically
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3

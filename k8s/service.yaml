@@ -1,0 +1,22 @@
+# =============================================================================
+# Kubernetes ClusterIP Service for cart-service
+# Exposes internal port 80 and routes traffic to container port 8080.
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: cart-service
+  namespace: e-commerce
+  labels:
+    app: cart-service
+    app.kubernetes.io/name: cart-service
+    app.kubernetes.io/part-of: ecommerce-platform
+spec:
+  type: ClusterIP
+  selector:
+    app: cart-service
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP

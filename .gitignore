@@ -1,0 +1,25 @@
+# Python & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Pytest, Coverage & Linting Caches
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.junit.xml
+
+# IDE & OS Files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Scan & Build Artifacts
+trivy-results.sarif
+.scannerwork/

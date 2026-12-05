@@ -1,0 +1,28 @@
+# Version Control
+.git
+.gitignore
+.github
+
+# Python Cache & Bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environments
+.venv/
+venv/
+env/
+
+# Test & Coverage Artifacts
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.junit.xml
+
+# CI/CD & Documentation (not needed inside runtime image)
+Jenkinsfile
+README.md
+k8s/
+.scannerwork/

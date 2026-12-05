@@ -1,0 +1,11 @@
+# =============================================================================
+# Kubernetes Namespace for E-Commerce Microservices
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e-commerce
+  labels:
+    name: e-commerce
+    app.kubernetes.io/part-of: ecommerce-platform
+    environment: production
